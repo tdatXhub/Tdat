@@ -1,0 +1,1071 @@
+--[[
+    ============================================================
+    tdatXnight  |  Menu Lua cho Roblox (Executor)
+    UI: WindUI  |  Dark theme, animation mượt
+    Chức năng: Aim, ESP (Box/Line/Name/Distance/Health), đổi màu ESP,
+               đánh nhanh, chạy nhanh, nhảy cao, info, player.
+    Lưu ý: cần executor có loadstring + Drawing (Delta, Fluxus, Synapse...).
+    ============================================================
+]]
+
+local WindUI
+do
+    local ok, res = pcall(function()
+        return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+    end)
+    if ok then
+        WindUI = res
+    end
+end
+
+if not WindUI then
+    warn("[tdatXnight] Không tải được WindUI. Kiểm tra mạng hoặc executor.")
+    return
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+local DrawingLib = Drawing or rawget(_G, "drawing")
+
+-- ============================================================
+-- CẤU HÌNH
+-- ============================================================
+local Config = {
+    aim = {
+        enabled = false,
+        key = "Chuột phải",
+        fov = 180,
+        smooth = 35,
+        part = "Head",
+        teamCheck = true,
+        maxDist = 500,
+        showFov = true,
+    },
+    esp = {
+        enabled = false,
+        box = true,
+        line = true,
+        name = true,
+        distance = true,
+        health = true,
+        teamCheck = true,
+        maxDist = 700,
+        thickness = 1,
+        color = Color3.fromRGB(0, 255, 140),
+    },
+    combat = {
+        enabled = false,
+        delay = 50,
+    },
+    move = {
+        speedOn = false,
+        speed = 32,
+        jumpOn = false,
+        jump = 120,
+    },
+}
+
+local function notify(title, content)
+    pcall(function()
+        WindUI:Notify({
+            Title = title or "tdatXnight",
+            Content = content or "",
+            Duration = 3,
+        })
+    end)
+end
+
+local function copyText(text)
+    pcall(function()
+        if setclipboard then
+            setclipboard(text)
+        end
+    end)
+end
+
+-- ============================================================
+-- HÀM DÙNG CHUNG
+-- ============================================================
+local function getCharParts(plr)
+    local char = plr.Character
+    if not char then
+        return nil
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 then
+        return nil
+    end
+    return char, hum, root
+end
+
+local function isTeammate(plr)
+    if plr == LocalPlayer then
+        return true
+    end
+    local myTeam = LocalPlayer.Team
+    return myTeam ~= nil and plr.Team == myTeam
+end
+
+local function getLocalHumanoid()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function resetWalk()
+    local hum = getLocalHumanoid()
+    if hum then
+        hum.WalkSpeed = 16
+    end
+end
+
+local function resetJump()
+    local hum = getLocalHumanoid()
+    if hum then
+        hum.UseJumpPower = true
+        hum.JumpPower = 50
+    end
+end
+
+local function applyMove()
+    local hum = getLocalHumanoid()
+    if not hum then
+        return
+    end
+    if Config.move.speedOn then
+        hum.WalkSpeed = Config.move.speed
+    end
+    if Config.move.jumpOn then
+        hum.UseJumpPower = true
+        hum.JumpPower = Config.move.jump
+    end
+end
+
+-- ============================================================
+-- ESP (Drawing API)
+-- ============================================================
+local espCache = {}
+
+local function newDrawing(class, props)
+    if not DrawingLib then
+        return nil
+    end
+    local ok, obj = pcall(function()
+        return DrawingLib.new(class)
+    end)
+    if not ok or not obj then
+        return nil
+    end
+    if props then
+        for k, v in pairs(props) do
+            pcall(function()
+                obj[k] = v
+            end)
+        end
+    end
+    return obj
+end
+
+local function createESPObjects()
+    local c = Config.esp
+    local box = newDrawing("Square", {
+        Filled = false,
+        Thickness = c.thickness,
+        Color = c.color,
+        Transparency = 1,
+        Visible = false,
+    })
+    local line = newDrawing("Line", {
+        Thickness = c.thickness,
+        Color = c.color,
+        Transparency = 1,
+        Visible = false,
+    })
+    local nameText = newDrawing("Text", {
+        Size = 14,
+        Center = true,
+        Outline = true,
+        OutlineColor = Color3.new(0, 0, 0),
+        Color = c.color,
+        Visible = false,
+        Font = 2,
+    })
+    local distText = newDrawing("Text", {
+        Size = 13,
+        Center = true,
+        Outline = true,
+        OutlineColor = Color3.new(0, 0, 0),
+        Color = c.color,
+        Visible = false,
+        Font = 2,
+    })
+    local healthBg = newDrawing("Square", {
+        Filled = true,
+        Color = Color3.new(0, 0, 0),
+        Transparency = 0.45,
+        Visible = false,
+    })
+    local healthFill = newDrawing("Square", {
+        Filled = true,
+        Color = Color3.fromRGB(0, 255, 80),
+        Transparency = 0,
+        Visible = false,
+    })
+    return {
+        box = box,
+        line = line,
+        nameText = nameText,
+        distText = distText,
+        healthBg = healthBg,
+        healthFill = healthFill,
+    }
+end
+
+local function hideESPObjects(objs)
+    if not objs then
+        return
+    end
+    for _, obj in pairs(objs) do
+        pcall(function()
+            obj.Visible = false
+        end)
+    end
+end
+
+local function hideAllESP()
+    for _, objs in pairs(espCache) do
+        hideESPObjects(objs)
+    end
+end
+
+local function removeESP(plr)
+    local objs = espCache[plr]
+    if not objs then
+        return
+    end
+    for _, obj in pairs(objs) do
+        pcall(function()
+            obj:Remove()
+        end)
+    end
+    espCache[plr] = nil
+end
+
+local function updateESP(cam)
+    if not Config.esp.enabled then
+        hideAllESP()
+        return
+    end
+    if not DrawingLib then
+        return
+    end
+
+    local active = {}
+    local camPos = cam.CFrame.Position
+    local screen = cam.ViewportSize
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not (Config.esp.teamCheck and isTeammate(plr)) then
+            local char, hum, root = getCharParts(plr)
+            if char and hum and root then
+                local dist = (camPos - root.Position).Magnitude
+                if dist <= Config.esp.maxDist then
+                    local okExt, ext = pcall(function()
+                        return char:GetExtentsSize()
+                    end)
+                    local height = okExt and ext.Y or 5.5
+                    if height < 3 then
+                        height = 5.5
+                    end
+
+                    local topPos = root.Position + Vector3.new(0, height / 2, 0)
+                    local botPos = root.Position - Vector3.new(0, height / 2, 0)
+                    local topV, onTop = cam:WorldToViewportPoint(topPos)
+                    local botV, onBot = cam:WorldToViewportPoint(botPos)
+
+                    if onTop and onBot and topV.Z > 0 and botV.Z > 0 then
+                        local boxH = math.abs(topV.Y - botV.Y)
+                        local boxW = math.max(boxH * 0.5, 8)
+                        if boxH >= 5 and boxH <= 4000 then
+                            local cx = (topV.X + botV.X) / 2
+                            local bx = cx - boxW / 2
+                            local by = math.min(topV.Y, botV.Y)
+
+                            local objs = espCache[plr]
+                            if not objs then
+                                objs = createESPObjects()
+                                espCache[plr] = objs
+                            end
+                            active[plr] = true
+
+                            local color = Config.esp.color
+                            local thick = Config.esp.thickness
+
+                            if objs.box then
+                                objs.box.Visible = Config.esp.box
+                                if Config.esp.box then
+                                    objs.box.Position = Vector2.new(bx, by)
+                                    objs.box.Size = Vector2.new(boxW, boxH)
+                                    objs.box.Color = color
+                                    objs.box.Thickness = thick
+                                end
+                            end
+
+                            if objs.line then
+                                objs.line.Visible = Config.esp.line
+                                if Config.esp.line then
+                                    objs.line.From = Vector2.new(screen.X / 2, screen.Y)
+                                    objs.line.To = Vector2.new(cx, by + boxH)
+                                    objs.line.Color = color
+                                    objs.line.Thickness = thick
+                                end
+                            end
+
+                            if objs.nameText then
+                                objs.nameText.Visible = Config.esp.name
+                                if Config.esp.name then
+                                    objs.nameText.Text = plr.Name
+                                    objs.nameText.Position = Vector2.new(cx, by - 17)
+                                    objs.nameText.Color = color
+                                end
+                            end
+
+                            if objs.distText then
+                                objs.distText.Visible = Config.esp.distance
+                                if Config.esp.distance then
+                                    objs.distText.Text = string.format("%d studs", math.floor(dist))
+                                    objs.distText.Position = Vector2.new(cx, by + boxH + 3)
+                                    objs.distText.Color = color
+                                end
+                            end
+
+                            if objs.healthBg and objs.healthFill then
+                                local showHealth = Config.esp.health
+                                objs.healthBg.Visible = showHealth
+                                objs.healthFill.Visible = showHealth
+                                if showHealth then
+                                    local maxHealth = math.max(hum.MaxHealth, 1)
+                                    local pct = math.clamp(hum.Health / maxHealth, 0, 1)
+                                    objs.healthBg.Position = Vector2.new(bx - 6, by)
+                                    objs.healthBg.Size = Vector2.new(3, boxH)
+                                    objs.healthFill.Position = Vector2.new(bx - 6, by + boxH * (1 - pct))
+                                    objs.healthFill.Size = Vector2.new(3, boxH * pct)
+                                    objs.healthFill.Color = Color3.fromRGB(
+                                        math.floor(255 * (1 - pct)),
+                                        math.floor(255 * pct),
+                                        60
+                                    )
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for plr, objs in pairs(espCache) do
+        if not active[plr] then
+            hideESPObjects(objs)
+        end
+    end
+end
+
+Players.PlayerRemoving:Connect(function(plr)
+    removeESP(plr)
+end)
+
+-- ============================================================
+-- AIM
+-- ============================================================
+local function isAimKeyDown()
+    local key = Config.aim.key
+    if key == "Chuột phải" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+    elseif key == "Chuột trái" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    end
+
+    local ok, code = pcall(function()
+        return Enum.KeyCode[key]
+    end)
+    if ok and code then
+        return UserInputService:IsKeyDown(code)
+    end
+    return false
+end
+
+local function findAimTarget(cam)
+    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local bestPart = nil
+    local bestDist = math.huge
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not (Config.aim.teamCheck and isTeammate(plr)) then
+            local char, hum, root = getCharParts(plr)
+            if char and hum and root then
+                local part = char:FindFirstChild(Config.aim.part)
+                if not part then
+                    part = char:FindFirstChild("Head") or root
+                end
+                if part and part:IsA("BasePart") then
+                    local dist = (cam.CFrame.Position - part.Position).Magnitude
+                    if dist <= Config.aim.maxDist then
+                        local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+                        if onScreen and screenPos.Z > 0 then
+                            local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                            if d <= Config.aim.fov and d < bestDist then
+                                bestDist = d
+                                bestPart = part
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestPart
+end
+
+local function aimStep(cam)
+    if not Config.aim.enabled then
+        return
+    end
+    if not isAimKeyDown() then
+        return
+    end
+
+    local myHum = getLocalHumanoid()
+    if not myHum or myHum.Health <= 0 then
+        return
+    end
+
+    local targetPart = findAimTarget(cam)
+    if not targetPart then
+        return
+    end
+
+    local current = cam.CFrame
+    local targetCFrame = CFrame.lookAt(current.Position, targetPart.Position)
+    local alpha = math.clamp(Config.aim.smooth / 100, 0.02, 1)
+    cam.CFrame = current:Lerp(targetCFrame, alpha)
+end
+
+local fovCircle = newDrawing("Circle", {
+    Visible = false,
+    Thickness = 1,
+    Color = Color3.fromRGB(255, 255, 255),
+    Transparency = 0.55,
+    Filled = false,
+    NumSides = 64,
+})
+
+local function updateFovCircle(cam)
+    if not fovCircle then
+        return
+    end
+    if Config.aim.enabled and Config.aim.showFov then
+        fovCircle.Visible = true
+        fovCircle.Position = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+        fovCircle.Radius = Config.aim.fov
+    else
+        fovCircle.Visible = false
+    end
+end
+
+-- ============================================================
+-- ĐÁNH NHANH
+-- ============================================================
+local lastAttack = 0
+
+local function combatStep()
+    if not Config.combat.enabled then
+        return
+    end
+    local now = os.clock()
+    if now - lastAttack < Config.combat.delay / 1000 then
+        return
+    end
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        lastAttack = now
+        pcall(function()
+            tool:Activate()
+        end)
+    end
+end
+
+-- ============================================================
+-- GIAO DIỆN WINDUI
+-- ============================================================
+local Window = WindUI:CreateWindow({
+    Title = "tdatXnight",
+    Icon = "crosshair",
+    Author = "tdatXnight",
+    Folder = "tdatXnight",
+    Size = UDim2.fromOffset(640, 500),
+    Transparent = true,
+    Theme = "Dark",
+    SideBarWidth = 190,
+    HasOutline = true,
+    OpenButton = {
+        Title = "tdatXnight",
+        CornerRadius = UDim.new(1, 0),
+        StrokeThickness = 3,
+        Enabled = true,
+        Draggable = true,
+        OnlyMobile = false,
+        Scale = 0.5,
+        Color = ColorSequence.new(Color3.fromHex("#7C3AED"), Color3.fromHex("#22D3EE")),
+    },
+})
+
+pcall(function()
+    Window:Tag({
+        Title = "v1.0",
+        Icon = "zap",
+        Color = Color3.fromHex("#7C3AED"),
+        Border = true,
+    })
+end)
+
+-- ============================================================
+-- TAB AIM
+-- ============================================================
+local AimTab = Window:Tab({
+    Title = "Aim",
+    Icon = "crosshair",
+    Desc = "Aimbot / FOV",
+})
+
+local AimSection = AimTab:Section({
+    Title = "Aimbot",
+    Opened = true,
+})
+
+AimSection:Toggle({
+    Title = "Bật Aim",
+    Desc = "Giữ nút kích hoạt để khóa tâm vào mục tiêu",
+    Value = false,
+    Callback = function(state)
+        Config.aim.enabled = state
+    end,
+})
+
+AimSection:Dropdown({
+    Title = "Nút kích hoạt",
+    Values = { "Chuột phải", "Chuột trái", "E", "Q", "F", "C", "LeftShift" },
+    Value = "Chuột phải",
+    Callback = function(value)
+        Config.aim.key = value
+    end,
+})
+
+AimSection:Dropdown({
+    Title = "Bộ phận ngắm",
+    Values = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" },
+    Value = "Head",
+    Callback = function(value)
+        Config.aim.part = value
+    end,
+})
+
+AimSection:Slider({
+    Title = "Vòng FOV (px)",
+    Value = { Min = 40, Max = 900, Default = 180 },
+    Step = 10,
+    Width = 180,
+    Callback = function(value)
+        Config.aim.fov = value
+    end,
+})
+
+AimSection:Slider({
+    Title = "Độ mượt",
+    Value = { Min = 5, Max = 100, Default = 35 },
+    Step = 1,
+    Width = 180,
+    Callback = function(value)
+        Config.aim.smooth = value
+    end,
+})
+
+AimSection:Slider({
+    Title = "Khoảng cách tối đa",
+    Value = { Min = 50, Max = 2000, Default = 500 },
+    Step = 10,
+    Width = 180,
+    Callback = function(value)
+        Config.aim.maxDist = value
+    end,
+})
+
+AimSection:Toggle({
+    Title = "Check team",
+    Desc = "Bỏ qua người cùng team",
+    Value = true,
+    Callback = function(state)
+        Config.aim.teamCheck = state
+    end,
+})
+
+AimSection:Toggle({
+    Title = "Hiện vòng FOV",
+    Value = true,
+    Callback = function(state)
+        Config.aim.showFov = state
+    end,
+})
+
+-- ============================================================
+-- TAB ESP
+-- ============================================================
+local EspTab = Window:Tab({
+    Title = "ESP",
+    Icon = "eye",
+    Desc = "Box / Line / Tên / Máu",
+})
+
+local EspSection = EspTab:Section({
+    Title = "ESP",
+    Opened = true,
+})
+
+EspSection:Toggle({
+    Title = "Bật ESP",
+    Value = false,
+    Callback = function(state)
+        Config.esp.enabled = state
+        if not state then
+            hideAllESP()
+        end
+    end,
+})
+
+EspSection:Toggle({
+    Title = "ESP Box",
+    Value = true,
+    Callback = function(state)
+        Config.esp.box = state
+    end,
+})
+
+EspSection:Toggle({
+    Title = "ESP Line",
+    Value = true,
+    Callback = function(state)
+        Config.esp.line = state
+    end,
+})
+
+EspSection:Toggle({
+    Title = "Tên người chơi",
+    Value = true,
+    Callback = function(state)
+        Config.esp.name = state
+    end,
+})
+
+EspSection:Toggle({
+    Title = "Khoảng cách",
+    Value = true,
+    Callback = function(state)
+        Config.esp.distance = state
+    end,
+})
+
+EspSection:Toggle({
+    Title = "Thanh máu",
+    Value = true,
+    Callback = function(state)
+        Config.esp.health = state
+    end,
+})
+
+EspSection:Toggle({
+    Title = "Check team",
+    Desc = "Bỏ qua người cùng team",
+    Value = true,
+    Callback = function(state)
+        Config.esp.teamCheck = state
+    end,
+})
+
+EspSection:Slider({
+    Title = "Khoảng cách tối đa",
+    Value = { Min = 50, Max = 3000, Default = 700 },
+    Step = 50,
+    Width = 180,
+    Callback = function(value)
+        Config.esp.maxDist = value
+    end,
+})
+
+EspSection:Slider({
+    Title = "Độ dày Box / Line",
+    Value = { Min = 1, Max = 5, Default = 1 },
+    Step = 1,
+    Width = 180,
+    Callback = function(value)
+        Config.esp.thickness = value
+    end,
+})
+
+EspSection:Colorpicker({
+    Title = "Màu ESP",
+    Desc = "Đổi màu Box / Line / Tên",
+    Default = Config.esp.color,
+    Callback = function(color)
+        Config.esp.color = color
+    end,
+})
+
+-- ============================================================
+-- TAB PLAYER
+-- ============================================================
+local PlayerTab = Window:Tab({
+    Title = "Player",
+    Icon = "users",
+    Desc = "Người chơi & di chuyển",
+})
+
+local function getPlayerNames()
+    local names = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            table.insert(names, plr.Name)
+        end
+    end
+    table.sort(names)
+    if #names == 0 then
+        names = { "(Chưa có ai)" }
+    end
+    return names
+end
+
+local function getPlayerByName(name)
+    if not name or name == "(Chưa có ai)" then
+        return nil
+    end
+    return Players:FindFirstChild(name)
+end
+
+local function getRoot(plr)
+    local char = plr and plr.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local initialNames = getPlayerNames()
+local selectedPlayer = initialNames[1]
+
+local PlayerSection = PlayerTab:Section({
+    Title = "Người chơi",
+    Opened = true,
+})
+
+local playerDropdown
+playerDropdown = PlayerSection:Dropdown({
+    Title = "Chọn người chơi",
+    Values = initialNames,
+    Value = selectedPlayer,
+    Callback = function(value)
+        selectedPlayer = value
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Dịch chuyển tới người chơi",
+    Icon = "move",
+    Callback = function()
+        local target = getPlayerByName(selectedPlayer)
+        local myRoot = getRoot(LocalPlayer)
+        local targetRoot = getRoot(target)
+        if myRoot and targetRoot then
+            pcall(function()
+                myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3)
+            end)
+            notify("tdatXnight", "Đã tới chỗ " .. target.Name)
+        else
+            notify("tdatXnight", "Không tìm thấy người chơi hoặc chưa có nhân vật")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Theo dõi (Spectate)",
+    Icon = "eye",
+    Callback = function()
+        local target = getPlayerByName(selectedPlayer)
+        local char = target and target.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local cam = Workspace.CurrentCamera
+        if cam and hum then
+            cam.CameraSubject = hum
+            notify("tdatXnight", "Đang theo dõi " .. target.Name)
+        else
+            notify("tdatXnight", "Không tìm thấy người chơi")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Về camera của mình",
+    Icon = "camera",
+    Callback = function()
+        local myHum = getLocalHumanoid()
+        local cam = Workspace.CurrentCamera
+        if cam and myHum then
+            cam.CameraSubject = myHum
+            notify("tdatXnight", "Đã về camera của bạn")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Copy UserId",
+    Icon = "copy",
+    Callback = function()
+        local target = getPlayerByName(selectedPlayer)
+        if target then
+            copyText(tostring(target.UserId))
+            notify("tdatXnight", "Đã copy UserId của " .. target.Name)
+        else
+            notify("tdatXnight", "Chưa chọn người chơi")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Làm mới danh sách",
+    Icon = "refresh-cw",
+    Callback = function()
+        local names = getPlayerNames()
+        pcall(function()
+            playerDropdown:Refresh(names)
+        end)
+        local found = false
+        for _, n in ipairs(names) do
+            if n == selectedPlayer then
+                found = true
+                break
+            end
+        end
+        if not found then
+            selectedPlayer = names[1]
+        end
+        notify("tdatXnight", "Đã làm mới danh sách người chơi")
+    end,
+})
+
+-- Di chuyển
+local MoveSection = PlayerTab:Section({
+    Title = "Di chuyển",
+    Opened = true,
+})
+
+MoveSection:Toggle({
+    Title = "Chạy nhanh",
+    Value = false,
+    Callback = function(state)
+        Config.move.speedOn = state
+        if not state then
+            resetWalk()
+        else
+            applyMove()
+        end
+    end,
+})
+
+MoveSection:Slider({
+    Title = "Tốc độ chạy",
+    Value = { Min = 16, Max = 300, Default = 32 },
+    Step = 1,
+    Width = 180,
+    Callback = function(value)
+        Config.move.speed = value
+        if Config.move.speedOn then
+            applyMove()
+        end
+    end,
+})
+
+MoveSection:Toggle({
+    Title = "Nhảy cao",
+    Value = false,
+    Callback = function(state)
+        Config.move.jumpOn = state
+        if not state then
+            resetJump()
+        else
+            applyMove()
+        end
+    end,
+})
+
+MoveSection:Slider({
+    Title = "Lực nhảy",
+    Value = { Min = 50, Max = 500, Default = 120 },
+    Step = 5,
+    Width = 180,
+    Callback = function(value)
+        Config.move.jump = value
+        if Config.move.jumpOn then
+            applyMove()
+        end
+    end,
+})
+
+-- Đánh nhanh
+local CombatSection = PlayerTab:Section({
+    Title = "Đánh nhanh",
+    Opened = true,
+})
+
+CombatSection:Toggle({
+    Title = "Bật đánh nhanh",
+    Desc = "Tự bấm Tool:Activate() liên tục khi cầm tool",
+    Value = false,
+    Callback = function(state)
+        Config.combat.enabled = state
+    end,
+})
+
+CombatSection:Slider({
+    Title = "Độ trễ (ms)",
+    Value = { Min = 10, Max = 500, Default = 50 },
+    Step = 10,
+    Width = 180,
+    Callback = function(value)
+        Config.combat.delay = value
+    end,
+})
+
+CombatSection:Paragraph({
+    Title = "Ghi chú",
+    Desc = "Game nào dùng remote riêng thay vì Tool.Activated thì cần chỉnh thêm tên remote.",
+})
+
+-- ============================================================
+-- TAB INFO
+-- ============================================================
+local InfoTab = Window:Tab({
+    Title = "Info",
+    Icon = "info",
+    Desc = "Thông tin game / người chơi",
+})
+
+local infoPara
+pcall(function()
+    infoPara = InfoTab:Paragraph({
+        Title = "Thông tin",
+        Desc = "Đang tải...",
+    })
+end)
+
+local function buildInfoText()
+    local plr = LocalPlayer
+    local char = plr.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+
+    local ping = 0
+    pcall(function()
+        ping = math.floor((plr:GetNetworkPing() or 0) * 1000)
+    end)
+
+    local healthText = "N/A"
+    if hum then
+        healthText = string.format("%d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth))
+    end
+
+    local posText = "N/A"
+    if root then
+        local p = root.Position
+        posText = string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z)
+    end
+
+    return string.format(
+        "Tên: %s (@%s) | UserId: %d\nPlaceId: %d | Người chơi: %d | Ping: %d ms\nMáu: %s\nVị trí: %s\nAim: %s | FOV: %d px",
+        plr.DisplayName,
+        plr.Name,
+        plr.UserId,
+        game.PlaceId,
+        #Players:GetPlayers(),
+        ping,
+        healthText,
+        posText,
+        Config.aim.key,
+        Config.aim.fov
+    )
+end
+
+pcall(function()
+    InfoTab:Button({
+        Title = "Copy thông tin",
+        Icon = "copy",
+        Callback = function()
+            copyText(buildInfoText())
+            notify("tdatXnight", "Đã copy thông tin")
+        end,
+    })
+
+    InfoTab:Button({
+        Title = "Làm mới thông tin",
+        Icon = "refresh-cw",
+        Callback = function()
+            if infoPara then
+                pcall(function()
+                    infoPara:SetDesc(buildInfoText())
+                end)
+            end
+            notify("tdatXnight", "Đã làm mới thông tin")
+        end,
+    })
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if infoPara then
+            pcall(function()
+                infoPara:SetDesc(buildInfoText())
+            end)
+        end
+    end
+end)
+
+-- ============================================================
+-- VÒNG LẶP CHÍNH
+-- ============================================================
+local function onRender()
+    local cam = Workspace.CurrentCamera
+    if not cam then
+        return
+    end
+
+    aimStep(cam)
+    updateFovCircle(cam)
+    updateESP(cam)
+    combatStep()
+end
+
+local bound = pcall(function()
+    RunService:BindToRenderStep("tdatXnight_Render", Enum.RenderPriority.Camera.Value + 1, onRender)
+end)
+if not bound then
+    RunService.RenderStepped:Connect(function()
+        onRender()
+    end)
+end
+
+RunService.Heartbeat:Connect(function()
+    applyMove()
+end)
+
+notify("tdatXnight", "Menu đã sẵn sàng — chúc bạn chơi vui 🔥")
