@@ -1,0 +1,1210 @@
+--[[
+    ============================================================
+    tdatXnight  |  Menu Lua cho Roblox (Executor)
+    UI: WindUI  |  Dark theme, animation mượt
+
+    Tính năng:
+      - Aim (khóa camera)
+      - Silent Aim (bắn bừa vẫn trúng) — hook Raycast/FindPartOnRay
+      - Aim ESP (vòng + đường + nhãn quanh mục tiêu silent)
+      - Hitbox Expansion (dự phòng cho game không hook được raycast)
+      - ESP: Box / Line / Name / Distance / Health
+      - Combat: đánh nhanh
+      - Move: chạy nhanh, nhảy cao
+      - Player: dịch chuyển, spectate, copy UserId
+      - Info: thông tin local
+
+    Yêu cầu executor:
+      - loadstring, Drawing, hookmetamethod, checkcaller, getnamecallmethod
+      - Nếu thiếu hookmetamethod/checkcaller/getnamecallmethod -> Silent Aim tự tắt
+        (các tính năng khác vẫn chạy).
+
+    ============================================================
+]]
+
+-- ============================================================
+-- 1. SERVICES & HÀM NỀN
+-- ============================================================
+local Players            = game:GetService("Players")
+local RunService         = game:GetService("RunService")
+local UserInputService   = game:GetService("UserInputService")
+local Workspace          = game:GetService("Workspace")
+local LocalPlayer        = Players.LocalPlayer
+local DrawingLib         = Drawing or rawget(_G, "drawing")
+
+-- Cờ khả dụng
+local HAS_LOADSTRING     = (loadstring ~= nil)
+local HAS_HTTPGET        = (game.HttpGet ~= nil)
+local HAS_HOOK           = (hookmetamethod ~= nil and checkcaller ~= nil and getnamecallmethod ~= nil)
+
+-- ============================================================
+-- 2. CẤU HÌNH
+-- ============================================================
+local Config = {
+    aim = {
+        enabled   = false,
+        key       = "Chuột phải",
+        fov       = 180,
+        smooth    = 35,
+        part      = "Head",
+        teamCheck = true,
+        maxDist   = 500,
+        showFov   = true,
+    },
+    silentAim = {
+        enabled    = false,
+        mode       = "Luôn luôn",   -- "Luôn luôn" | "Giữ nút"
+        key        = "Chuột phải",
+        fov        = 180,
+        maxDist    = 500,
+        part       = "Head",
+        teamCheck  = true,
+        wallCheck  = false,
+        prediction = 0,             -- mili giây dự đoán chuyển động
+        showTarget = true,
+    },
+    hitbox = {
+        enabled = false,
+        mult    = 1.5,
+    },
+    esp = {
+        enabled   = false,
+        box       = true,
+        line      = true,
+        name      = true,
+        distance  = true,
+        health    = true,
+        teamCheck = true,
+        maxDist   = 700,
+        thickness = 1,
+        color     = Color3.fromRGB(0, 255, 140),
+    },
+    combat = {
+        enabled = false,
+        delay   = 50,
+    },
+    move = {
+        speedOn = false,
+        speed   = 32,
+        jumpOn  = false,
+        jump    = 120,
+    },
+}
+
+-- ============================================================
+-- 3. HELPER DÙNG CHUNG
+-- ============================================================
+local function notify(title, content)
+    pcall(function()
+        WindUI:Notify({
+            Title = title or "tdatXnight",
+            Content = content or "",
+            Duration = 3,
+        })
+    end)
+end
+
+local function copyText(text)
+    pcall(function()
+        if setclipboard then setclipboard(text) end
+    end)
+end
+
+local function getCharParts(plr)
+    local char = plr and plr.Character
+    if not char then return nil end
+    local hum  = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health <= 0 then return nil end
+    return char, hum, root
+end
+
+local function isTeammate(plr)
+    if plr == LocalPlayer then return true end
+    local myTeam = LocalPlayer.Team
+    return myTeam ~= nil and plr.Team == myTeam
+end
+
+local function getLocalHumanoid()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function isKeyDown(keyName)
+    if keyName == "Chuột phải" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+    elseif keyName == "Chuột trái" then
+        return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+    end
+    local ok, code = pcall(function()
+        return Enum.KeyCode[keyName]
+    end)
+    if ok and code then
+        return UserInputService:IsKeyDown(code)
+    end
+    return false
+end
+
+local function findTargetByConfig(cam, cfg)
+    local center   = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+    local bestPart = nil
+    local bestDist = math.huge
+    local camPos   = cam.CFrame.Position
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not (cfg.teamCheck and isTeammate(plr)) then
+            local char, hum, root = getCharParts(plr)
+            if char and hum and root then
+                local part = char:FindFirstChild(cfg.part)
+                if not part then
+                    part = char:FindFirstChild("Head") or root
+                end
+                if part and part:IsA("BasePart") then
+                    local dist = (camPos - part.Position).Magnitude
+                    if dist <= cfg.maxDist then
+                        local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+                        if onScreen and screenPos.Z > 0 then
+                            local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                            if d <= cfg.fov and d < bestDist then
+                                bestDist = d
+                                bestPart = part
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestPart then return nil end
+    return bestPart, bestDist
+end
+
+-- ============================================================
+-- 4. DRAWING HELPERS
+-- ============================================================
+local function newDrawing(class, props)
+    if not DrawingLib then return nil end
+    local ok, obj = pcall(function() return DrawingLib.new(class) end)
+    if not ok or not obj then return nil end
+    if props then
+        for k, v in pairs(props) do
+            pcall(function() obj[k] = v end)
+        end
+    end
+    return obj
+end
+
+-- ============================================================
+-- 5. ESP (Drawing)
+-- ============================================================
+local espCache = {}
+
+local function createESPObjects()
+    local c = Config.esp
+    return {
+        box       = newDrawing("Square", { Filled = false, Thickness = c.thickness, Color = c.color, Transparency = 1, Visible = false }),
+        line      = newDrawing("Line",   { Thickness = c.thickness, Color = c.color, Transparency = 1, Visible = false }),
+        nameText  = newDrawing("Text",   { Size = 14, Center = true, Outline = true, OutlineColor = Color3.new(0,0,0), Color = c.color, Visible = false, Font = 2 }),
+        distText  = newDrawing("Text",   { Size = 13, Center = true, Outline = true, OutlineColor = Color3.new(0,0,0), Color = c.color, Visible = false, Font = 2 }),
+        healthBg  = newDrawing("Square", { Filled = true, Color = Color3.new(0,0,0), Transparency = 0.45, Visible = false }),
+        healthFill= newDrawing("Square", { Filled = true, Color = Color3.fromRGB(0, 255, 80), Transparency = 0, Visible = false }),
+    }
+end
+
+local function hideESPObjects(objs)
+    if not objs then return end
+    for _, obj in pairs(objs) do
+        pcall(function() obj.Visible = false end)
+    end
+end
+
+local function hideAllESP()
+    for _, objs in pairs(espCache) do
+        hideESPObjects(objs)
+    end
+end
+
+local function removeESP(plr)
+    local objs = espCache[plr]
+    if not objs then return end
+    for _, obj in pairs(objs) do
+        pcall(function() obj:Remove() end)
+    end
+    espCache[plr] = nil
+end
+
+local function updateESP(cam)
+    if not Config.esp.enabled then
+        hideAllESP()
+        return
+    end
+    if not DrawingLib then return end
+
+    local active  = {}
+    local camPos  = cam.CFrame.Position
+    local screen  = cam.ViewportSize
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not (Config.esp.teamCheck and isTeammate(plr)) then
+            local char, hum, root = getCharParts(plr)
+            if char and hum and root then
+                local dist = (camPos - root.Position).Magnitude
+                if dist <= Config.esp.maxDist then
+                    local okExt, ext = pcall(function() return char:GetExtentsSize() end)
+                    local height = (okExt and ext.Y) or 5.5
+                    if height < 3 then height = 5.5 end
+
+                    local topPos = root.Position + Vector3.new(0, height / 2, 0)
+                    local botPos = root.Position - Vector3.new(0, height / 2, 0)
+                    local topV, onTop = cam:WorldToViewportPoint(topPos)
+                    local botV, onBot = cam:WorldToViewportPoint(botPos)
+
+                    if onTop and onBot and topV.Z > 0 and botV.Z > 0 then
+                        local boxH = math.abs(topV.Y - botV.Y)
+                        local boxW = math.max(boxH * 0.5, 8)
+                        if boxH >= 5 and boxH <= 4000 then
+                            local cx = (topV.X + botV.X) / 2
+                            local bx = cx - boxW / 2
+                            local by = math.min(topV.Y, botV.Y)
+
+                            local objs = espCache[plr]
+                            if not objs then
+                                objs = createESPObjects()
+                                espCache[plr] = objs
+                            end
+                            active[plr] = true
+
+                            local color = Config.esp.color
+                            local thick = Config.esp.thickness
+
+                            if objs.box then
+                                objs.box.Visible = Config.esp.box
+                                if Config.esp.box then
+                                    objs.box.Position   = Vector2.new(bx, by)
+                                    objs.box.Size       = Vector2.new(boxW, boxH)
+                                    objs.box.Color      = color
+                                    objs.box.Thickness  = thick
+                                end
+                            end
+
+                            if objs.line then
+                                objs.line.Visible = Config.esp.line
+                                if Config.esp.line then
+                                    objs.line.From      = Vector2.new(screen.X / 2, screen.Y)
+                                    objs.line.To        = Vector2.new(cx, by + boxH)
+                                    objs.line.Color     = color
+                                    objs.line.Thickness = thick
+                                end
+                            end
+
+                            if objs.nameText then
+                                objs.nameText.Visible = Config.esp.name
+                                if Config.esp.name then
+                                    objs.nameText.Text     = plr.Name
+                                    objs.nameText.Position = Vector2.new(cx, by - 17)
+                                    objs.nameText.Color    = color
+                                end
+                            end
+
+                            if objs.distText then
+                                objs.distText.Visible = Config.esp.distance
+                                if Config.esp.distance then
+                                    objs.distText.Text     = string.format("%d studs", math.floor(dist))
+                                    objs.distText.Position = Vector2.new(cx, by + boxH + 3)
+                                    objs.distText.Color    = color
+                                end
+                            end
+
+                            if objs.healthBg and objs.healthFill then
+                                local showHealth = Config.esp.health
+                                objs.healthBg.Visible   = showHealth
+                                objs.healthFill.Visible = showHealth
+                                if showHealth then
+                                    local maxHealth = math.max(hum.MaxHealth, 1)
+                                    local pct = math.clamp(hum.Health / maxHealth, 0, 1)
+                                    objs.healthBg.Position   = Vector2.new(bx - 6, by)
+                                    objs.healthBg.Size       = Vector2.new(3, boxH)
+                                    objs.healthFill.Position = Vector2.new(bx - 6, by + boxH * (1 - pct))
+                                    objs.healthFill.Size     = Vector2.new(3, boxH * pct)
+                                    objs.healthFill.Color    = Color3.fromRGB(
+                                        math.floor(255 * (1 - pct)),
+                                        math.floor(255 * pct),
+                                        60
+                                    )
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for plr, objs in pairs(espCache) do
+        if not active[plr] then
+            hideESPObjects(objs)
+        end
+    end
+end
+
+-- ============================================================
+-- 6. SILENT AIM (hook Raycast / FindPartOnRay*)
+-- ============================================================
+local SilentAim = {
+    available   = HAS_HOOK,
+    installed   = false,
+    targetCache = nil,   -- { part, position } — cập nhật mỗi frame
+}
+
+local function shouldSilentAimActive()
+    if Config.silentAim.mode == "Luôn luôn" then
+        return true
+    end
+    return isKeyDown(Config.silentAim.key)
+end
+
+-- Trả về args đã sửa (cùng bảng) hoặc nil nếu không redirect.
+local function silentAimProcess(self, lowerMethod, args)
+    if not Config.silentAim.enabled then return nil end
+    if self ~= Workspace then return nil end
+    local target = SilentAim.targetCache
+    if not target or not target.part or not target.part.Parent then return nil end
+    if not shouldSilentAimActive() then return nil end
+
+    local targetPos = target.position
+
+    if lowerMethod == "raycast" then
+        local origin = args[1]
+        if typeof(origin) ~= "Vector3" then return nil end
+        args[2] = targetPos - origin
+        return args
+    elseif lowerMethod == "findpartonray"
+        or lowerMethod == "findpartonraywithignorelist"
+        or lowerMethod == "findpartonraywithwhitelist" then
+        local ray = args[1]
+        if typeof(ray) ~= "Ray" then return nil end
+        args[1] = Ray.new(ray.Origin, targetPos - ray.Origin)
+        return args
+    end
+
+    return nil
+end
+
+local function installSilentAimHook()
+    if not SilentAim.available then return false end
+    if SilentAim.installed then return true end
+
+    local ok = pcall(function()
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            if not checkcaller() then
+                local method = getnamecallmethod()
+                if method then
+                    local lower = string.lower(method)
+                    local args  = { ... }
+                    local newArgs = silentAimProcess(self, lower, args)
+                    if newArgs then
+                        return oldNamecall(self, table.unpack(newArgs))
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end)
+    end)
+
+    SilentAim.installed = ok
+    return ok
+end
+
+-- Cập nhật targetCache mỗi frame
+local function updateSilentAimTarget(cam)
+    if not Config.silentAim.enabled then
+        SilentAim.targetCache = nil
+        return
+    end
+    local part = findTargetByConfig(cam, Config.silentAim)
+    if not part then
+        SilentAim.targetCache = nil
+        return
+    end
+
+    local pos = part.Position
+
+    -- Dự đoán chuyển động
+    if Config.silentAim.prediction > 0 then
+        local vel = part.AssemblyLinearVelocity or part.Velocity
+        if vel then
+            pos = pos + vel * (Config.silentAim.prediction / 1000)
+        end
+    end
+
+    -- LoS check
+    if Config.silentAim.wallCheck then
+        local origin = cam.CFrame.Position
+        local rayDir = pos - origin
+        local params = RaycastParams.new()
+        local ignore = {}
+        if LocalPlayer.Character then table.insert(ignore, LocalPlayer.Character) end
+        if part.Parent then table.insert(ignore, part.Parent) end
+        params.FilterDescendantsInstances = ignore
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        -- Dùng workspace.Raycast trực tiếp; an toàn vì checkcaller() == true trong closure này.
+        local hit = Workspace:Raycast(origin, rayDir, params)
+        if hit then
+            SilentAim.targetCache = nil
+            return
+        end
+    end
+
+    SilentAim.targetCache = { part = part, position = pos }
+end
+
+-- ============================================================
+-- 7. AIM ESP (vòng + đường + nhãn quanh mục tiêu silent)
+-- ============================================================
+local aimEspCircle = newDrawing("Circle", { Visible = false, Thickness = 1, Color = Color3.fromRGB(255, 60, 60), Transparency = 0.2, Filled = false, NumSides = 64 })
+local aimEspLine   = newDrawing("Line",   { Visible = false, Thickness = 1, Color = Color3.fromRGB(255, 60, 60), Transparency = 0.4 })
+local aimEspText   = newDrawing("Text",   { Visible = false, Size = 12, Center = true, Outline = true, OutlineColor = Color3.new(0,0,0), Color = Color3.fromRGB(255, 60, 60), Font = 2, Text = "SILENT" })
+
+local function updateAimESP(cam)
+    if not (aimEspCircle and aimEspLine and aimEspText) then return end
+
+    local target = SilentAim.targetCache
+    if not (Config.silentAim.enabled and Config.silentAim.showTarget and target and target.part) then
+        aimEspCircle.Visible = false
+        aimEspLine.Visible   = false
+        aimEspText.Visible   = false
+        return
+    end
+
+    local screenPos, onScreen = cam:WorldToViewportPoint(target.position)
+    if not onScreen or screenPos.Z <= 0 then
+        aimEspCircle.Visible = false
+        aimEspLine.Visible   = false
+        aimEspText.Visible   = false
+        return
+    end
+
+    local screen = cam.ViewportSize
+    aimEspCircle.Visible  = true
+    aimEspCircle.Position = Vector2.new(screenPos.X, screenPos.Y)
+    aimEspCircle.Radius   = 22
+
+    aimEspLine.Visible = true
+    aimEspLine.From    = Vector2.new(screen.X / 2, screen.Y)
+    aimEspLine.To      = Vector2.new(screenPos.X, screenPos.Y)
+
+    aimEspText.Visible  = true
+    aimEspText.Position = Vector2.new(screenPos.X, screenPos.Y - 34)
+end
+
+-- ============================================================
+-- 8. AIM (khóa camera — không silent)
+-- ============================================================
+local function aimStep(cam)
+    if not Config.aim.enabled then return end
+    if not isKeyDown(Config.aim.key) then return end
+
+    local myHum = getLocalHumanoid()
+    if not myHum or myHum.Health <= 0 then return end
+
+    local targetPart = findTargetByConfig(cam, Config.aim)
+    if not targetPart then return end
+
+    local current = cam.CFrame
+    local targetCFrame = CFrame.lookAt(current.Position, targetPart.Position)
+    local alpha = math.clamp(Config.aim.smooth / 100, 0.02, 1)
+    cam.CFrame = current:Lerp(targetCFrame, alpha)
+end
+
+local fovCircle = newDrawing("Circle", {
+    Visible = false,
+    Thickness = 1,
+    Color = Color3.fromRGB(255, 255, 255),
+    Transparency = 0.55,
+    Filled = false,
+    NumSides = 64,
+})
+
+local function updateFovCircle(cam)
+    if not fovCircle then return end
+    if Config.aim.enabled and Config.aim.showFov then
+        fovCircle.Visible  = true
+        fovCircle.Position = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+        fovCircle.Radius   = Config.aim.fov
+    else
+        fovCircle.Visible = false
+    end
+end
+
+-- ============================================================
+-- 9. HITBOX EXPANSION (dự phòng)
+-- ============================================================
+local hitboxCache = {}
+
+local function restoreHitbox(plr)
+    local data = hitboxCache[plr]
+    if data and data.part and data.part.Parent then
+        pcall(function()
+            data.part.Size = data.size
+            data.part.LocalTransparencyModifier = 0
+        end)
+    end
+    hitboxCache[plr] = nil
+end
+
+local function restoreAllHitbox()
+    for plr in pairs(hitboxCache) do
+        restoreHitbox(plr)
+    end
+end
+
+local function applyHitbox(plr)
+    local char, hum, root = getCharParts(plr)
+    if not root then return end
+    if not hitboxCache[plr] then
+        hitboxCache[plr] = { part = root, size = root.Size }
+    end
+    local orig = hitboxCache[plr].size
+    pcall(function()
+        root.Size = orig * Config.hitbox.mult
+        root.LocalTransparencyModifier = 1
+    end)
+end
+
+local function updateHitbox()
+    if not Config.hitbox.enabled then
+        restoreAllHitbox()
+        return
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and not (Config.silentAim.teamCheck and isTeammate(plr)) then
+            applyHitbox(plr)
+        end
+    end
+end
+
+-- ============================================================
+-- 10. COMBAT (đánh nhanh)
+-- ============================================================
+local lastAttack = 0
+
+local function combatStep()
+    if not Config.combat.enabled then return end
+    local now = os.clock()
+    if now - lastAttack < Config.combat.delay / 1000 then return end
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        lastAttack = now
+        pcall(function() tool:Activate() end)
+    end
+end
+
+-- ============================================================
+-- 11. MOVE (chạy nhanh, nhảy cao)
+-- ============================================================
+local function resetWalk()
+    local hum = getLocalHumanoid()
+    if hum then hum.WalkSpeed = 16 end
+end
+
+local function resetJump()
+    local hum = getLocalHumanoid()
+    if hum then
+        hum.UseJumpPower = true
+        hum.JumpPower = 50
+    end
+end
+
+local function applyMove()
+    local hum = getLocalHumanoid()
+    if not hum then return end
+    if Config.move.speedOn then
+        hum.WalkSpeed = Config.move.speed
+    end
+    if Config.move.jumpOn then
+        hum.UseJumpPower = true
+        hum.JumpPower = Config.move.jump
+    end
+end
+
+-- ============================================================
+-- 12. TẢI WINDUI
+-- ============================================================
+local WindUI
+if HAS_LOADSTRING and HAS_HTTPGET then
+    local ok, res = pcall(function()
+        return loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+    end)
+    if ok then WindUI = res end
+end
+
+if not WindUI then
+    warn("[tdatXnight] Không tải được WindUI. Kiểm tra mạng hoặc executor.")
+    return
+end
+
+-- Cài hook silent aim ngay sau khi WindUI sẵn sàng (để notify dùng được)
+if SilentAim.available then
+    installSilentAimHook()
+end
+
+-- ============================================================
+-- 13. GIAO DIỆN WINDUI
+-- ============================================================
+local Window = WindUI:CreateWindow({
+    Title = "tdatXnight",
+    Icon = "crosshair",
+    Author = "tdatXnight",
+    Folder = "tdatXnight",
+    Size = UDim2.fromOffset(640, 500),
+    Transparent = true,
+    Theme = "Dark",
+    SideBarWidth = 190,
+    HasOutline = true,
+    OpenButton = {
+        Title = "tdatXnight",
+        CornerRadius = UDim.new(1, 0),
+        StrokeThickness = 3,
+        Enabled = true,
+        Draggable = true,
+        OnlyMobile = false,
+        Scale = 0.5,
+        Color = ColorSequence.new(Color3.fromHex("#7C3AED"), Color3.fromHex("#22D3EE")),
+    },
+})
+
+pcall(function()
+    Window:Tag({
+        Title = "v1.1",
+        Icon = "zap",
+        Color = Color3.fromHex("#7C3AED"),
+        Border = true,
+    })
+end)
+
+-- ============================================================
+-- 14. TAB AIM
+-- ============================================================
+local AimTab = Window:Tab({ Title = "Aim", Icon = "crosshair", Desc = "Aimbot / FOV" })
+local AimSection = AimTab:Section({ Title = "Aimbot (khóa camera)", Opened = true })
+
+AimSection:Toggle({
+    Title = "Bật Aim",
+    Desc = "Giữ nút kích hoạt để khóa tâm vào mục tiêu",
+    Value = false,
+    Callback = function(state) Config.aim.enabled = state end,
+})
+
+AimSection:Dropdown({
+    Title = "Nút kích hoạt",
+    Values = { "Chuột phải", "Chuột trái", "E", "Q", "F", "C", "LeftShift" },
+    Value = "Chuột phải",
+    Callback = function(v) Config.aim.key = v end,
+})
+
+AimSection:Dropdown({
+    Title = "Bộ phận ngắm",
+    Values = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" },
+    Value = "Head",
+    Callback = function(v) Config.aim.part = v end,
+})
+
+AimSection:Slider({
+    Title = "Vòng FOV (px)",
+    Value = { Min = 40, Max = 900, Default = 180 },
+    Step = 10, Width = 180,
+    Callback = function(v) Config.aim.fov = v end,
+})
+
+AimSection:Slider({
+    Title = "Độ mượt",
+    Value = { Min = 5, Max = 100, Default = 35 },
+    Step = 1, Width = 180,
+    Callback = function(v) Config.aim.smooth = v end,
+})
+
+AimSection:Slider({
+    Title = "Khoảng cách tối đa",
+    Value = { Min = 50, Max = 2000, Default = 500 },
+    Step = 10, Width = 180,
+    Callback = function(v) Config.aim.maxDist = v end,
+})
+
+AimSection:Toggle({
+    Title = "Check team",
+    Desc = "Bỏ qua người cùng team",
+    Value = true,
+    Callback = function(s) Config.aim.teamCheck = s end,
+})
+
+AimSection:Toggle({
+    Title = "Hiện vòng FOV",
+    Value = true,
+    Callback = function(s) Config.aim.showFov = s end,
+})
+
+-- ============================================================
+-- 15. TAB SILENT (silent aim + aim ESP + hitbox)
+-- ============================================================
+local SilentTab = Window:Tab({ Title = "Silent", Icon = "target", Desc = "Silent Aim / Aim ESP / Hitbox" })
+
+local SilentSection = SilentTab:Section({ Title = "Silent Aim (bắn bừa vẫn trúng)", Opened = true })
+
+if not SilentAim.available then
+    SilentSection:Paragraph({
+        Title = "Cảnh báo",
+        Desc = "Executor thiếu hookmetamethod/checkcaller/getnamecallmethod — Silent Aim tự động tắt.",
+    })
+end
+
+SilentSection:Toggle({
+    Title = "Bật Silent Aim",
+    Desc = "Hook Raycast/FindPartOnRay để chuyển hướng đạn tới mục tiêu",
+    Value = false,
+    Callback = function(state)
+        if state and not SilentAim.available then
+            notify("tdatXnight", "Executor không hỗ trợ hook — Silent Aim không bật được")
+            return
+        end
+        Config.silentAim.enabled = state
+        if not state then
+            SilentAim.targetCache = nil
+        end
+    end,
+})
+
+SilentSection:Dropdown({
+    Title = "Chế độ",
+    Desc = "Luôn luôn = bắn bừa vẫn trúng; Giữ nút = chỉ redirect khi giữ phím",
+    Values = { "Luôn luôn", "Giữ nút" },
+    Value = "Luôn luôn",
+    Callback = function(v) Config.silentAim.mode = v end,
+})
+
+SilentSection:Dropdown({
+    Title = "Nút kích hoạt",
+    Values = { "Chuột phải", "Chuột trái", "E", "Q", "F", "C", "LeftShift" },
+    Value = "Chuột phải",
+    Callback = function(v) Config.silentAim.key = v end,
+})
+
+SilentSection:Dropdown({
+    Title = "Bộ phận ngắm",
+    Values = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" },
+    Value = "Head",
+    Callback = function(v) Config.silentAim.part = v end,
+})
+
+SilentSection:Slider({
+    Title = "Vòng FOV (px)",
+    Value = { Min = 40, Max = 900, Default = 180 },
+    Step = 10, Width = 180,
+    Callback = function(v) Config.silentAim.fov = v end,
+})
+
+SilentSection:Slider({
+    Title = "Khoảng cách tối đa",
+    Value = { Min = 50, Max = 2000, Default = 500 },
+    Step = 10, Width = 180,
+    Callback = function(v) Config.silentAim.maxDist = v end,
+})
+
+SilentSection:Slider({
+    Title = "Dự đoán chuyển động (ms)",
+    Value = { Min = 0, Max = 200, Default = 0 },
+    Step = 10, Width = 180,
+    Callback = function(v) Config.silentAim.prediction = v end,
+})
+
+SilentSection:Toggle({
+    Title = "Check team",
+    Value = true,
+    Callback = function(s) Config.silentAim.teamCheck = s end,
+})
+
+SilentSection:Toggle({
+    Title = "Check tường (LoS)",
+    Desc = "Bật: chỉ redirect khi không bị tường chắn",
+    Value = false,
+    Callback = function(s) Config.silentAim.wallCheck = s end,
+})
+
+SilentSection:Toggle({
+    Title = "Hiện Aim ESP",
+    Desc = "Vòng + đường + nhãn quanh mục tiêu silent",
+    Value = true,
+    Callback = function(s) Config.silentAim.showTarget = s end,
+})
+
+local HitboxSection = SilentTab:Section({ Title = "Hitbox Expansion", Opened = true })
+
+HitboxSection:Paragraph({
+    Title = "Khi nào dùng",
+    Desc = "Game không hook được Raycast (dùng server hit detection) — mở hitbox để tăng diện tích trúng đạn (client-side).",
+})
+
+HitboxSection:Toggle({
+    Title = "Bật mở rộng hitbox",
+    Value = false,
+    Callback = function(s)
+        Config.hitbox.enabled = s
+        if not s then
+            restoreAllHitbox()
+        end
+    end,
+})
+
+HitboxSection:Slider({
+    Title = "Hệ số phóng to",
+    Value = { Min = 1.2, Max = 5.0, Default = 1.5 },
+    Step = 0.1, Width = 180,
+    Callback = function(v) Config.hitbox.mult = v end,
+})
+
+-- ============================================================
+-- 16. TAB ESP
+-- ============================================================
+local EspTab = Window:Tab({ Title = "ESP", Icon = "eye", Desc = "Box / Line / Tên / Máu" })
+local EspSection = EspTab:Section({ Title = "ESP", Opened = true })
+
+EspSection:Toggle({
+    Title = "Bật ESP",
+    Value = false,
+    Callback = function(s)
+        Config.esp.enabled = s
+        if not s then hideAllESP() end
+    end,
+})
+EspSection:Toggle({ Title = "ESP Box",        Value = true, Callback = function(s) Config.esp.box      = s end })
+EspSection:Toggle({ Title = "ESP Line",       Value = true, Callback = function(s) Config.esp.line     = s end })
+EspSection:Toggle({ Title = "Tên người chơi", Value = true, Callback = function(s) Config.esp.name     = s end })
+EspSection:Toggle({ Title = "Khoảng cách",    Value = true, Callback = function(s) Config.esp.distance = s end })
+EspSection:Toggle({ Title = "Thanh máu",      Value = true, Callback = function(s) Config.esp.health   = s end })
+EspSection:Toggle({ Title = "Check team",     Value = true, Callback = function(s) Config.esp.teamCheck= s end })
+
+EspSection:Slider({
+    Title = "Khoảng cách tối đa",
+    Value = { Min = 50, Max = 3000, Default = 700 },
+    Step = 50, Width = 180,
+    Callback = function(v) Config.esp.maxDist = v end,
+})
+
+EspSection:Slider({
+    Title = "Độ dày Box / Line",
+    Value = { Min = 1, Max = 5, Default = 1 },
+    Step = 1, Width = 180,
+    Callback = function(v) Config.esp.thickness = v end,
+})
+
+EspSection:Colorpicker({
+    Title = "Màu ESP",
+    Desc = "Đổi màu Box / Line / Tên",
+    Default = Config.esp.color,
+    Callback = function(c) Config.esp.color = c end,
+})
+
+-- ============================================================
+-- 17. TAB PLAYER
+-- ============================================================
+local PlayerTab = Window:Tab({ Title = "Player", Icon = "users", Desc = "Người chơi & di chuyển" })
+
+local function getPlayerNames()
+    local names = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            table.insert(names, plr.Name)
+        end
+    end
+    table.sort(names)
+    if #names == 0 then
+        names = { "(Chưa có ai)" }
+    end
+    return names
+end
+
+local function getPlayerByName(name)
+    if not name or name == "(Chưa có ai)" then return nil end
+    return Players:FindFirstChild(name)
+end
+
+local function getRoot(plr)
+    local char = plr and plr.Character
+    return char and char:FindFirstChild("HumanoidRootPart")
+end
+
+local initialNames   = getPlayerNames()
+local selectedPlayer = initialNames[1]
+
+local PlayerSection = PlayerTab:Section({ Title = "Người chơi", Opened = true })
+
+local playerDropdown
+playerDropdown = PlayerSection:Dropdown({
+    Title = "Chọn người chơi",
+    Values = initialNames,
+    Value = selectedPlayer,
+    Callback = function(v) selectedPlayer = v end,
+})
+
+local function refreshPlayerDropdown()
+    if not playerDropdown then return end
+    local names = getPlayerNames()
+    pcall(function() playerDropdown:Refresh(names) end)
+    local found = false
+    for _, n in ipairs(names) do
+        if n == selectedPlayer then found = true; break end
+    end
+    if not found then
+        selectedPlayer = names[1]
+    end
+end
+
+PlayerSection:Button({
+    Title = "Dịch chuyển tới người chơi",
+    Icon = "move",
+    Callback = function()
+        local target = getPlayerByName(selectedPlayer)
+        local myRoot = getRoot(LocalPlayer)
+        local targetRoot = getRoot(target)
+        if myRoot and targetRoot then
+            pcall(function()
+                myRoot.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3)
+            end)
+            notify("tdatXnight", "Đã tới chỗ " .. target.Name)
+        else
+            notify("tdatXnight", "Không tìm thấy người chơi hoặc chưa có nhân vật")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Theo dõi (Spectate)",
+    Icon = "eye",
+    Callback = function()
+        local target = getPlayerByName(selectedPlayer)
+        local char = target and target.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local cam = Workspace.CurrentCamera
+        if cam and hum then
+            cam.CameraSubject = hum
+            notify("tdatXnight", "Đang theo dõi " .. target.Name)
+        else
+            notify("tdatXnight", "Không tìm thấy người chơi")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Về camera của mình",
+    Icon = "camera",
+    Callback = function()
+        local myHum = getLocalHumanoid()
+        local cam = Workspace.CurrentCamera
+        if cam and myHum then
+            cam.CameraSubject = myHum
+            notify("tdatXnight", "Đã về camera của bạn")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Copy UserId",
+    Icon = "copy",
+    Callback = function()
+        local target = getPlayerByName(selectedPlayer)
+        if target then
+            copyText(tostring(target.UserId))
+            notify("tdatXnight", "Đã copy UserId của " .. target.Name)
+        else
+            notify("tdatXnight", "Chưa chọn người chơi")
+        end
+    end,
+})
+
+PlayerSection:Button({
+    Title = "Làm mới danh sách",
+    Icon = "refresh-cw",
+    Callback = function()
+        refreshPlayerDropdown()
+        notify("tdatXnight", "Đã làm mới danh sách người chơi")
+    end,
+})
+
+local MoveSection = PlayerTab:Section({ Title = "Di chuyển", Opened = true })
+
+MoveSection:Toggle({
+    Title = "Chạy nhanh",
+    Value = false,
+    Callback = function(s)
+        Config.move.speedOn = s
+        if not s then resetWalk() else applyMove() end
+    end,
+})
+MoveSection:Slider({
+    Title = "Tốc độ chạy",
+    Value = { Min = 16, Max = 300, Default = 32 },
+    Step = 1, Width = 180,
+    Callback = function(v)
+        Config.move.speed = v
+        if Config.move.speedOn then applyMove() end
+    end,
+})
+MoveSection:Toggle({
+    Title = "Nhảy cao",
+    Value = false,
+    Callback = function(s)
+        Config.move.jumpOn = s
+        if not s then resetJump() else applyMove() end
+    end,
+})
+MoveSection:Slider({
+    Title = "Lực nhảy",
+    Value = { Min = 50, Max = 500, Default = 120 },
+    Step = 5, Width = 180,
+    Callback = function(v)
+        Config.move.jump = v
+        if Config.move.jumpOn then applyMove() end
+    end,
+})
+
+local CombatSection = PlayerTab:Section({ Title = "Đánh nhanh", Opened = true })
+CombatSection:Toggle({
+    Title = "Bật đánh nhanh",
+    Desc = "Tự bấm Tool:Activate() liên tục khi cầm tool",
+    Value = false,
+    Callback = function(s) Config.combat.enabled = s end,
+})
+CombatSection:Slider({
+    Title = "Độ trễ (ms)",
+    Value = { Min = 10, Max = 500, Default = 50 },
+    Step = 10, Width = 180,
+    Callback = function(v) Config.combat.delay = v end,
+})
+CombatSection:Paragraph({
+    Title = "Ghi chú",
+    Desc = "Game dùng remote riêng thay vì Tool.Activated cần chỉnh thêm tên remote.",
+})
+
+-- ============================================================
+-- 18. TAB INFO
+-- ============================================================
+local InfoTab = Window:Tab({ Title = "Info", Icon = "info", Desc = "Thông tin game / người chơi" })
+
+local infoPara
+pcall(function()
+    infoPara = InfoTab:Paragraph({ Title = "Thông tin", Desc = "Đang tải..." })
+end)
+
+local function buildInfoText()
+    local plr  = LocalPlayer
+    local char = plr.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+
+    local ping = 0
+    pcall(function()
+        ping = math.floor((plr:GetNetworkPing() or 0) * 1000)
+    end)
+
+    local healthText = "N/A"
+    if hum then
+        healthText = string.format("%d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth))
+    end
+
+    local posText = "N/A"
+    if root then
+        local p = root.Position
+        posText = string.format("%.1f, %.1f, %.1f", p.X, p.Y, p.Z)
+    end
+
+    return string.format(
+        "Tên: %s (@%s) | UserId: %d\nPlaceId: %d | Người chơi: %d | Ping: %d ms\nMáu: %s\nVị trí: %s\nAim: %s | FOV: %d px\nSilent: %s | Mode: %s",
+        plr.DisplayName, plr.Name, plr.UserId,
+        game.PlaceId, #Players:GetPlayers(), ping,
+        healthText, posText,
+        Config.aim.key, Config.aim.fov,
+        tostring(Config.silentAim.enabled), Config.silentAim.mode
+    )
+end
+
+pcall(function()
+    InfoTab:Button({
+        Title = "Copy thông tin",
+        Icon = "copy",
+        Callback = function()
+            copyText(buildInfoText())
+            notify("tdatXnight", "Đã copy thông tin")
+        end,
+    })
+    InfoTab:Button({
+        Title = "Làm mới thông tin",
+        Icon = "refresh-cw",
+        Callback = function()
+            if infoPara then
+                pcall(function() infoPara:SetDesc(buildInfoText()) end)
+            end
+            notify("tdatXnight", "Đã làm mới thông tin")
+        end,
+    })
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if infoPara then
+            pcall(function() infoPara:SetDesc(buildInfoText()) end)
+        end
+    end
+end)
+
+-- ============================================================
+-- 19. SỰ KIỆN PLAYER
+-- ============================================================
+Players.PlayerRemoving:Connect(function(plr)
+    removeESP(plr)
+    restoreHitbox(plr)
+    task.wait(0.3)
+    refreshPlayerDropdown()
+end)
+
+Players.PlayerAdded:Connect(function()
+    task.wait(0.5)
+    refreshPlayerDropdown()
+end)
+
+-- ============================================================
+-- 20. VÒNG LẶP CHÍNH
+-- ============================================================
+local function onRender()
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+
+    aimStep(cam)
+    updateFovCircle(cam)
+
+    updateSilentAimTarget(cam)
+    updateAimESP(cam)
+
+    updateESP(cam)
+    combatStep()
+end
+
+local bound = pcall(function()
+    RunService:BindToRenderStep("tdatXnight_Render", Enum.RenderPriority.Camera.Value + 1, onRender)
+end)
+if not bound then
+    RunService.RenderStepped:Connect(function() onRender() end)
+end
+
+RunService.Heartbeat:Connect(function()
+    applyMove()
+    updateHitbox()
+end)
+
+-- ============================================================
+-- 21. THÔNG BÁO KHỞI ĐỘNG
+-- ============================================================
+notify("tdatXnight", " tdat dep zai — cu to" .. (SilentAim.installed and "đã bật hook" or "không khả dụng"))
